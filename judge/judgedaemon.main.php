@@ -2895,7 +2895,10 @@ class JudgeDaemon
             }
         }
         if ($bothFilesExist) {
-            return $tcfile;
+            if ($this->testcaseMatchesHash($tcfile, $testcase_hash)) {
+                return $tcfile;
+            }
+            logmsg(LOG_WARNING, "Cached testcase $testcase_id does not match hash $testcase_hash, fetching it again.");
         }
         $content = $this->request(sprintf('judgehosts/get_files/testcase/%s', $testcase_id), 'GET', '', false);
         if ($content === null) {
@@ -2912,8 +2915,24 @@ class JudgeDaemon
         }
         unset($files);
 
+        if (!$this->testcaseMatchesHash($tcfile, $testcase_hash)) {
+            $error = 'Downloaded testcase ' . $testcase_id . ' does not match hash ' . $testcase_hash
+                . ', check your problem integrity.';
+            logmsg(LOG_ERR, $error);
+            $this->disable('testcase', 'testcaseid', $testcase_id, $error, $judgetaskid);
+            return null;
+        }
+
         logmsg(LOG_INFO, "  💾 Fetched new testcase $testcase_id.");
         return $tcfile;
+    }
+
+    /**
+     * @param array{input: string, output: string} $tcfile
+     */
+    private function testcaseMatchesHash(array $tcfile, string $testcase_hash): bool
+    {
+        return md5_file($tcfile['input']) . '_' . md5_file($tcfile['output']) === $testcase_hash;
     }
 
     private function initsignals(): void
