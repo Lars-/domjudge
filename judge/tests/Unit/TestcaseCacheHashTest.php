@@ -6,12 +6,15 @@ use DOMjudge\JudgeDaemon;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
+use ReflectionProperty;
 
 class TestcaseCacheHashTest extends TestCase
 {
     private ?JudgeDaemon $daemon = null;
     private ?ReflectionMethod $fetchTestcase = null;
     private ?ReflectionMethod $testcaseMatchesHash = null;
+    private ?ReflectionMethod $clearTestcaseCache = null;
+    private ?ReflectionProperty $verifiedTestcases = null;
     private string $tempDir;
 
     protected function setUp(): void
@@ -20,6 +23,8 @@ class TestcaseCacheHashTest extends TestCase
         $this->daemon = $reflection->newInstanceWithoutConstructor();
         $this->fetchTestcase = $reflection->getMethod('fetchTestcase');
         $this->testcaseMatchesHash = $reflection->getMethod('testcaseMatchesHash');
+        $this->clearTestcaseCache = $reflection->getMethod('clearTestcaseCache');
+        $this->verifiedTestcases = $reflection->getProperty('verifiedTestcases');
 
         $this->tempDir = sys_get_temp_dir() . '/domjudge-test-' . uniqid();
         mkdir($this->tempDir, 0755, true);
@@ -65,6 +70,31 @@ class TestcaseCacheHashTest extends TestCase
         $result = $this->fetchTestcase->invoke($this->daemon, $this->tempDir, '42', 1, $hash);
 
         $this->assertSame($tcfile, $result);
+    }
+
+    public function testCachedTestcaseIsCheckedOnlyOnce(): void
+    {
+        $hash = md5("1 2\n") . '_' . md5("3\n");
+        $tcfile = $this->writeCachedTestcase($hash, "1 2\n", "3\n");
+        $this->assertSame($tcfile, $this->fetchTestcase->invoke($this->daemon, $this->tempDir, '42', 1, $hash));
+
+        // Already checked by this process, so it is neither hashed nor fetched again.
+        file_put_contents($tcfile['input'], "1 3\n");
+        $result = $this->fetchTestcase->invoke($this->daemon, $this->tempDir, '42', 1, $hash);
+
+        $this->assertSame($tcfile, $result);
+    }
+
+    public function testClearingTestcaseCacheForgetsCheckedTestcases(): void
+    {
+        $hash = md5("1 2\n") . '_' . md5("3\n");
+        $this->writeCachedTestcase($hash, "1 2\n", "3\n");
+        $this->fetchTestcase->invoke($this->daemon, $this->tempDir, '42', 1, $hash);
+        $this->assertCount(1, $this->verifiedTestcases->getValue($this->daemon));
+
+        $this->assertTrue($this->clearTestcaseCache->invoke($this->daemon, $this->tempDir));
+
+        $this->assertSame([], $this->verifiedTestcases->getValue($this->daemon));
     }
 
     public function testMatchingTestcaseFilesMatchHash(): void
