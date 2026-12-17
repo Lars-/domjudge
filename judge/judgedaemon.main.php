@@ -189,6 +189,9 @@ class JudgeDaemon
 
     private const EXTERNAL_IDENTIFIER_REGEX = '/^[a-zA-Z0-9_.-]+$/';
 
+    // How often to download a testcase before giving up on a hash mismatch.
+    private const TESTCASE_FETCH_ATTEMPTS = 3;
+
     private static ?JudgeDaemon $instance = null;
 
     /**
@@ -2909,37 +2912,50 @@ class JudgeDaemon
             }
             logmsg(LOG_WARNING, "Cached testcase $testcase_id does not match hash $testcase_hash, fetching it again.");
         }
-        $content = $this->request(sprintf('judgehosts/get_files/testcase/%s', $testcase_id), 'GET', '', false);
-        if ($content === null) {
-            $error = 'Download of testcase failed for case ' . $testcase_id . ', check your problem integrity.';
-            logmsg(LOG_ERR, $error);
-            $this->disable('testcase', 'testcaseid', $testcase_id, $error, $judgetaskid);
-            return null;
-        }
-        $files = dj_json_decode($content);
-        unset($content);
         // Only move the files into the cache once they match the hash.
         $tmpfile = [
             'input' => $tcfile['input'] . '.tmp',
             'output' => $tcfile['output'] . '.tmp',
         ];
-        foreach ($files as $file) {
-            $filename = $tmpfile[$file['filename']];
-            file_put_contents($filename, base64_decode($file['content']));
-        }
-        unset($files);
+        // A mismatch can be a one-off corruption on this judgehost, so fetch
+        // again before blaming the testcase itself.
+        for ($attempt = 1; ; $attempt++) {
+            $content = $this->request(sprintf('judgehosts/get_files/testcase/%s', $testcase_id), 'GET', '', false);
+            if ($content === null) {
+                $error = 'Download of testcase failed for case ' . $testcase_id . ', check your problem integrity.';
+                logmsg(LOG_ERR, $error);
+                $this->disable('testcase', 'testcaseid', $testcase_id, $error, $judgetaskid);
+                return null;
+            }
+            $files = dj_json_decode($content);
+            unset($content);
+            foreach ($files as $file) {
+                $filename = $tmpfile[$file['filename']];
+                $decoded = base64_decode($file['content']);
+                if (file_put_contents($filename, $decoded) !== strlen($decoded)) {
+                    $this->disable('judgehost', 'hostname', $this->myhost, "Could not write testcase file '$filename'.", $judgetaskid);
+                    return null;
+                }
+            }
+            unset($files, $decoded);
 
-        if (!$this->testcaseMatchesHash($tmpfile, $testcase_hash)) {
+            if ($this->testcaseMatchesHash($tmpfile, $testcase_hash)) {
+                break;
+            }
             foreach ($tmpfile as $filename) {
                 if (file_exists($filename)) {
                     unlink($filename);
                 }
             }
-            $error = 'Downloaded testcase ' . $testcase_id . ' does not match hash ' . $testcase_hash
-                . ', check your problem integrity.';
-            logmsg(LOG_ERR, $error);
-            $this->disable('testcase', 'testcaseid', $testcase_id, $error, $judgetaskid);
-            return null;
+            if ($attempt >= self::TESTCASE_FETCH_ATTEMPTS) {
+                $error = 'Downloaded testcase ' . $testcase_id . ' does not match hash ' . $testcase_hash
+                    . ' after ' . $attempt . ' attempts, check your problem integrity.';
+                logmsg(LOG_ERR, $error);
+                $this->disable('testcase', 'testcaseid', $testcase_id, $error, $judgetaskid);
+                return null;
+            }
+            logmsg(LOG_WARNING, "Downloaded testcase $testcase_id does not match hash $testcase_hash, "
+                . "fetching it again ($attempt/" . self::TESTCASE_FETCH_ATTEMPTS . ").");
         }
         foreach (['input', 'output'] as $inout) {
             if (!rename($tmpfile[$inout], $tcfile[$inout])) {
